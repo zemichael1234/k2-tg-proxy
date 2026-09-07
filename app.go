@@ -12,6 +12,7 @@ import (
 	"os/signal"
 	"path/filepath"
 	"strconv"
+	"time"
 
 	"github.com/gotd/td/session"
 	"github.com/gotd/td/telegram"
@@ -43,32 +44,61 @@ func extractMsgID(u tg.UpdatesClass) int {
 	return 0
 }
 
-func main() {
-	apiIDStr := "38950844"
-	if apiIDStr == "" {
-		fmt.Println("Error: TG_API_ID environment variable is missing.")
-		return
+func getEnvOrDefault(key, fallback string) string {
+	if val := os.Getenv(key); val != "" {
+		return val
 	}
+	return fallback
+}
+
+// Helper to safely extract chats from gotd interface return type
+func extractChats(dialogs tg.MessagesDialogsClass) []tg.ChatClass {
+	switch d := dialogs.(type) {
+	case *tg.MessagesDialogs:
+		return d.Chats
+	case *tg.MessagesDialogsSlice:
+		return d.Chats
+	default:
+		return nil
+	}
+}
+
+// Helper to safely extract messages from gotd interface return type
+func extractMessages(res tg.MessagesMessagesClass) []tg.MessageClass {
+	switch m := res.(type) {
+	case *tg.MessagesMessages:
+		return m.Messages
+	case *tg.MessagesMessagesSlice:
+		return m.Messages
+	case *tg.MessagesChannelMessages:
+		return m.Messages
+	default:
+		return nil
+	}
+}
+
+func main() {
+	apiIDStr := getEnvOrDefault("TG_API_ID", "38950844")
 	apiID, err := strconv.Atoi(apiIDStr)
 	if err != nil {
 		fmt.Println("Error: TG_API_ID must be a valid integer.")
 		return
 	}
 
-	apiHash := "170355e1d0af93895197ed736293784a"
-	if apiHash == "" {
-		fmt.Println("Error: TG_API_HASH environment variable is missing.")
+	apiHash := getEnvOrDefault("TG_API_HASH", "170355e1d0af93895197ed736293784a")
+	phone := getEnvOrDefault("TG_PHONE", "+251924414105")
+
+	channelIDStr := getEnvOrDefault("TG_CHANNEL_ID", "4399715035")
+	targetChannelID, err := strconv.ParseInt(channelIDStr, 10, 64)
+	if err != nil {
+		fmt.Println("Error: TG_CHANNEL_ID must be a valid 64-bit integer.")
 		return
 	}
 
-	phone := "+251924414105"
-	if phone == "" {
-		fmt.Println("Error: TG_PHONE environment variable is missing.")
-		return
-	}
+	port := getEnvOrDefault("PORT", "8080")
 
-	// Hardcoded Private Channel ID (from -1004399715035)
-	var targetChannelID int64 = 4399715035
+	// Channel to receive OTP code asynchronously via HTTP
+	codeChan := make(chan string, 1)
 
 	sessionStorage := &session.FileStorage{Path: "session.json"}
 	client := telegram.NewClient(apiID, apiHash, telegram.Options{
@@ -79,62 +109,59 @@ func main() {
 	defer cancel()
 
 	err = client.Run(ctx, func(ctx context.Context) error {
-		flow := auth.NewFlow(
-			auth.Constant(phone, "", auth.CodeAuthenticatorFunc(func(ctx context.Context, sentCode *tg.AuthSentCode) (string, error) {
-				fmt.Print("Enter the code you received: ")
-				var code string
-				_, err := fmt.Scanln(&code)
-				return code, err
-			})),
-			auth.SendCodeOptions{},
-		)
-		if err := flow.Run(ctx, client.Auth()); err != nil {
-			return err
-		}
-
 		api := client.API()
-
-		// Fetch dialogs with explicit OffsetPeer to avoid serialization error
-		dialogs, err := api.MessagesGetDialogs(ctx, &tg.MessagesGetDialogsRequest{
-			OffsetPeer: &tg.InputPeerEmpty{},
-			Limit:      100,
-		})
-		if err != nil {
-			return fmt.Errorf("failed to fetch dialogs: %w", err)
-		}
-
-		var resolvedChannel *tg.Channel
-		var chats []tg.ChatClass
-
-		switch d := dialogs.(type) {
-		case *tg.MessagesDialogs:
-			chats = d.Chats
-		case *tg.MessagesDialogsSlice:
-			chats = d.Chats
-		}
-
-		for _, chat := range chats {
-			if ch, ok := chat.(*tg.Channel); ok && ch.ID == targetChannelID {
-				resolvedChannel = ch
-				break
-			}
-		}
-
-		if resolvedChannel == nil {
-			return fmt.Errorf("private channel ID %d not found in account's chats", targetChannelID)
-		}
-
-		// Construct Target Peer for the private channel
-		targetPeer := &tg.InputPeerChannel{
-			ChannelID:  resolvedChannel.ID,
-			AccessHash: resolvedChannel.AccessHash,
-		}
-
 		u := uploader.NewUploader(api)
 		d := downloader.NewDownloader()
 
-		// POST /upload - Uploads file to private channel
-		http.HandleFunc("/upload", func(w http.ResponseWriter, r *http.Request) {
+		mux := http.NewServeMux()
+
+		// 1. Web UI for entering OTP Code or uploading files
+		mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "text/html")
+			fmt.Fprint(w, `
+				<!DOCTYPE html>
+				<html>
+				<head><title>K2 DB Control Panel</title></head>
+				<body style="font-family: sans-serif; padding: 20px;">
+					<h2>1. Telegram Authentication</h2>
+					<p>If prompted, enter the OTP code sent to your Telegram account:</p>
+					<form action="/submit-code" method="POST">
+						<input type="text" name="code" placeholder="Enter Telegram Code" required />
+						<button type="submit">Submit Code</button>
+					</form>
+					<hr/>
+					<h2>2. Upload File</h2>
+					<form action="/upload" method="POST" enctype="multipart/form-data">
+						<input type="file" name="file" required />
+						<button type="submit">Upload to K2 DB</button>
+					</form>
+				</body>
+				</html>
+			`)
+		})
+
+		// 2. HTTP Endpoint to receive the OTP code
+		mux.HandleFunc("/submit-code", func(w http.ResponseWriter, r *http.Request) {
+			if r.Method != http.MethodPost {
+				http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
+				return
+			}
+			code := r.FormValue("code")
+			if code == "" {
+				http.Error(w, "Missing code parameter", http.StatusBadRequest)
+				return
+			}
+
+			select {
+			case codeChan <- code:
+				fmt.Fprint(w, "Code received successfully! Processing authentication...")
+			default:
+				fmt.Fprint(w, "Code already submitted or auth not currently waiting for a code.")
+			}
+		})
+
+		// POST /upload
+		mux.HandleFunc("/upload", func(w http.ResponseWriter, r *http.Request) {
 			if r.Method != http.MethodPost {
 				http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
 				return
@@ -158,6 +185,34 @@ func main() {
 				mimeType = "application/octet-stream"
 			}
 
+			// Retrieve target peer
+			dialogs, err := api.MessagesGetDialogs(r.Context(), &tg.MessagesGetDialogsRequest{
+				OffsetPeer: &tg.InputPeerEmpty{},
+				Limit:      100,
+			})
+			if err != nil {
+				http.Error(w, fmt.Sprintf("Failed to fetch dialogs: %v", err), http.StatusInternalServerError)
+				return
+			}
+
+			var resolvedChannel *tg.Channel
+			for _, chat := range extractChats(dialogs) {
+				if ch, ok := chat.(*tg.Channel); ok && ch.ID == targetChannelID {
+					resolvedChannel = ch
+					break
+				}
+			}
+
+			if resolvedChannel == nil {
+				http.Error(w, "Target channel not found in account dialogs", http.StatusInternalServerError)
+				return
+			}
+
+			targetPeer := &tg.InputPeerChannel{
+				ChannelID:  resolvedChannel.ID,
+				AccessHash: resolvedChannel.AccessHash,
+			}
+
 			updates, err := api.MessagesSendMedia(r.Context(), &tg.MessagesSendMediaRequest{
 				Peer:     targetPeer,
 				RandomID: generateRandomID(),
@@ -174,17 +229,15 @@ func main() {
 				return
 			}
 
-			msgID := extractMsgID(updates)
-
 			w.Header().Set("Content-Type", "application/json")
 			json.NewEncoder(w).Encode(map[string]interface{}{
 				"status": "success",
-				"id":     msgID,
+				"id":     extractMsgID(updates),
 			})
 		})
 
-		// GET /photo?id=1042 - Downloads file from channel by message ID
-		http.HandleFunc("/photo", func(w http.ResponseWriter, r *http.Request) {
+		// GET /photo?id=1042
+		mux.HandleFunc("/photo", func(w http.ResponseWriter, r *http.Request) {
 			idStr := r.URL.Query().Get("id")
 			msgID, err := strconv.Atoi(idStr)
 			if err != nil {
@@ -192,35 +245,46 @@ func main() {
 				return
 			}
 
+			dialogs, err := api.MessagesGetDialogs(r.Context(), &tg.MessagesGetDialogsRequest{
+				OffsetPeer: &tg.InputPeerEmpty{},
+				Limit:      100,
+			})
+			if err != nil {
+				http.Error(w, fmt.Sprintf("Failed to fetch channel info: %v", err), http.StatusInternalServerError)
+				return
+			}
+
+			var resolvedChannel *tg.Channel
+			for _, chat := range extractChats(dialogs) {
+				if ch, ok := chat.(*tg.Channel); ok && ch.ID == targetChannelID {
+					resolvedChannel = ch
+					break
+				}
+			}
+
+			if resolvedChannel == nil {
+				http.Error(w, "Private channel not found", http.StatusNotFound)
+				return
+			}
+
 			res, err := api.ChannelsGetMessages(r.Context(), &tg.ChannelsGetMessagesRequest{
 				Channel: resolvedChannel.AsInput(),
-				ID: []tg.InputMessageClass{
-					&tg.InputMessageID{ID: msgID},
-				},
+				ID:      []tg.InputMessageClass{&tg.InputMessageID{ID: msgID}},
 			})
 			if err != nil {
 				http.Error(w, fmt.Sprintf("Failed to fetch message: %v", err), http.StatusInternalServerError)
 				return
 			}
 
-			var msg *tg.Message
-			switch r := res.(type) {
-			case *tg.MessagesMessages:
-				if len(r.Messages) > 0 {
-					msg, _ = r.Messages[0].(*tg.Message)
-				}
-			case *tg.MessagesMessagesSlice:
-				if len(r.Messages) > 0 {
-					msg, _ = r.Messages[0].(*tg.Message)
-				}
-			case *tg.MessagesChannelMessages:
-				if len(r.Messages) > 0 {
-					msg, _ = r.Messages[0].(*tg.Message)
-				}
+			messages := extractMessages(res)
+			if len(messages) == 0 {
+				http.Error(w, "Media not found for given ID", http.StatusNotFound)
+				return
 			}
 
-			if msg == nil {
-				http.Error(w, "Media not found for given ID", http.StatusNotFound)
+			msg, ok := messages[0].(*tg.Message)
+			if !ok || msg == nil {
+				http.Error(w, "Invalid message format", http.StatusNotFound)
 				return
 			}
 
@@ -266,17 +330,43 @@ func main() {
 			}
 		})
 
-		server := &http.Server{Addr: ":8080"}
-		go func() {
-			<-ctx.Done()
-			server.Shutdown(context.Background())
-		}()
-
-		fmt.Println("K2 DB Storage API running on http://localhost:8080")
-		if err := server.ListenAndServe(); err != http.ErrServerClosed {
-			return err
+		// Start HTTP server in a non-blocking goroutine so Render's health checks pass immediately
+		server := &http.Server{
+			Addr:              ":" + port,
+			Handler:           mux,
+			ReadHeaderTimeout: 5 * time.Second,
+			IdleTimeout:       120 * time.Second,
 		}
 
+		go func() {
+			fmt.Printf("K2 DB Storage API running on http://0.0.0.0:%s\n", port)
+			if err := server.ListenAndServe(); err != http.ErrServerClosed {
+				fmt.Printf("HTTP server error: %v\n", err)
+			}
+		}()
+
+		defer server.Shutdown(context.Background())
+
+		// Handle Auth Flow asynchronously via codeChan
+		flow := auth.NewFlow(
+			auth.Constant(phone, "", auth.CodeAuthenticatorFunc(func(authCtx context.Context, sentCode *tg.AuthSentCode) (string, error) {
+				fmt.Println("--> Telegram requested authentication code. Waiting for input at http://<your-render-url>/")
+				select {
+				case code := <-codeChan:
+					return code, nil
+				case <-authCtx.Done():
+					return "", authCtx.Err()
+				}
+			})),
+			auth.SendCodeOptions{},
+		)
+
+		if err := flow.Run(ctx, client.Auth()); err != nil {
+			return fmt.Errorf("auth flow error: %w", err)
+		}
+
+		fmt.Println("Telegram client successfully authenticated and running.")
+		<-ctx.Done()
 		return nil
 	})
 
