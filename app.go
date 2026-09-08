@@ -2,10 +2,8 @@ package main
 
 import (
 	"context"
-	"crypto/rand"
 	"encoding/json"
 	"fmt"
-	"math/big"
 	"mime"
 	"net/http"
 	"os"
@@ -22,10 +20,10 @@ import (
 	"github.com/gotd/td/tg"
 )
 
-func generateRandomID() int64 {
-	n, _ := rand.Int(rand.Reader, big.NewInt(1<<62))
-	return n.Int64()
-}
+// func generateRandomID() int64 {
+// 	n, _ := rand.Int(rand.Reader, big.NewInt(1<<62))
+// 	return n.Int64()
+// }
 
 func extractMsgID(u tg.UpdatesClass) int {
 	switch u := u.(type) {
@@ -214,8 +212,7 @@ func main() {
 			}
 
 			updates, err := api.MessagesSendMedia(r.Context(), &tg.MessagesSendMediaRequest{
-				Peer:     targetPeer,
-				RandomID: generateRandomID(),
+				Peer: targetPeer,
 				Media: &tg.InputMediaUploadedDocument{
 					File:     uploadedFile,
 					MimeType: mimeType,
@@ -233,6 +230,7 @@ func main() {
 			json.NewEncoder(w).Encode(map[string]interface{}{
 				"status": "success",
 				"id":     extractMsgID(updates),
+				"uniq":   "its_me_render",
 			})
 		})
 
