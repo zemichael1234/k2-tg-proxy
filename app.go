@@ -61,16 +61,16 @@ func extractChats(dialogs tg.MessagesDialogsClass) []tg.ChatClass {
 }
 
 func main() {
-	apiIDStr := getEnvOrDefault("TG_API_ID", "38950844")
+	apiIDStr := getEnvOrDefault("TG_API_ID", "your fallback api id")
 	apiID, err := strconv.Atoi(apiIDStr)
 	if err != nil {
 		fmt.Println("Error: TG_API_ID must be a valid integer.")
 		return
 	}
 
-	apiHash := getEnvOrDefault("TG_API_HASH", "170355e1d0af93895197ed736293784a")
+	apiHash := getEnvOrDefault("TG_API_HASH", "your fallback api hash")
 
-	channelIDStr := getEnvOrDefault("TG_CHANNEL_ID", "4399715035")
+	channelIDStr := getEnvOrDefault("TG_CHANNEL_ID", "default channel")
 	targetChannelID, err := strconv.ParseInt(channelIDStr, 10, 64)
 	if err != nil {
 		fmt.Println("Error: TG_CHANNEL_ID must be a valid 64-bit integer.")
